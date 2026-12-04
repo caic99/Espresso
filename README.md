@@ -79,6 +79,25 @@ Add `~/.local/bin` to your `PATH` if needed.
 The GUI's Swift package product is named `EspressoApp` to avoid a filename collision
 with `espresso` on macOS; the app bundle is still named `Espresso.app`.
 
+### Command-line help
+
+Run `espresso --help` (or `espresso help`) to see the available commands:
+
+```text
+Usage: espresso COMMAND [options]
+
+  start [minutes] [--id NAME]   Start an active background session
+  stop [--id NAME]              End a session (safe to repeat)
+  status [--id NAME]            Show plain-text session status
+  run [--id NAME] -- CMD [ARG]  Keep awake until CMD exits
+
+start and controls use ID 'default'. run generates an ID if omitted;
+status without --id lists all live CLI sessions. Use --id to control a run.
+start keeps awake; stop releases keep-awake and ends the session.
+The display may sleep; CLI sessions do not change lid-close behavior.
+Exit codes: 0 success, 1 operation failed, 2 usage error; run returns CMD's code.
+```
+
 | Command | Behavior |
 | --- | --- |
 | `espresso start [minutes]` | Create an active background session, optionally timed. |
@@ -139,7 +158,6 @@ the process's assertion, and the next `start` can reclaim the stale endpoint.
 Persistent `.lock` files are harmless and are kept to serialize concurrent starts.
 
 ### Legacy GUI launch arguments
-
 
 `--activate [minutes]` starts a session at launch:
 
