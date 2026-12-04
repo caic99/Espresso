@@ -1,5 +1,7 @@
 # Standalone Espresso CLI
 
+> Historical standalone design; superseded by the unified-session design and plan.
+
 Approved intent: let shell commands and agent hooks keep a Mac awake and release
 keep-awake when work finishes, without connecting to the menu bar application.
 

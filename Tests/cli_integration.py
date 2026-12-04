@@ -7,6 +7,7 @@ import select
 from pathlib import Path
 import re
 import signal
+import socket
 import subprocess
 import sys
 import tempfile
@@ -14,12 +15,15 @@ import time
 import unittest
 
 BINARY = str(Path(sys.argv.pop(1) if len(sys.argv) > 1 else '.build/debug/espresso').resolve())
+APP = str(Path(os.environ.get('ESPRESSO_APP_PATH', 'build/Espresso.app')).resolve())
+APP_BINARY = str(Path(APP) / 'Contents/MacOS/Espresso')
 
 
 class CLIIntegration(unittest.TestCase):
     def setUp(self):
         self.directory = tempfile.TemporaryDirectory(prefix='espresso-test-', dir='/tmp')
-        self.env = dict(os.environ, ESPRESSO_RUNTIME_DIR=self.directory.name)
+        self.env = dict(os.environ, ESPRESSO_RUNTIME_DIR=self.directory.name, ESPRESSO_APP_PATH=APP)
+        self.app_pid = None
         self.ids = set()
         self.processes = []
 
@@ -27,6 +31,9 @@ class CLIIntegration(unittest.TestCase):
         result = subprocess.run([BINARY, *args], env=self.env, capture_output=True,
                                 text=True, timeout=10)
         self.assertEqual(result.returncode, expected, result.stdout + result.stderr)
+        match = re.search(r'pid=(\d+)', result.stdout)
+        if match:
+            self.app_pid = int(match.group(1))
         return result.stdout
 
     def wait_for(self, condition):
@@ -37,10 +44,16 @@ class CLIIntegration(unittest.TestCase):
             time.sleep(0.04)
         self.fail('Timed out waiting for session transition')
 
-    def held(self, name):
+    def app_held(self):
+        if self.app_pid is None:
+            return False
         result = subprocess.run(['/usr/bin/pmset', '-g', 'assertions'],
                                 capture_output=True, text=True, check=True)
-        return f'Espresso CLI session: {name}' in result.stdout
+        return any(f'pid {self.app_pid}(' in line and 'Espresso keep-awake session' in line
+                   for line in result.stdout.splitlines())
+
+    def held(self, name):
+        return f'{name}: active' in self.cli('status', '--id', name) and self.app_held()
 
     def process_exited(self, pid):
         result = subprocess.run(['/bin/ps', '-p', str(pid), '-o', 'stat='],
@@ -57,21 +70,32 @@ class CLIIntegration(unittest.TestCase):
         return process
 
     def tearDown(self):
-        for name in self.ids:
-            subprocess.run([BINARY, 'stop', '--id', name], env=self.env,
-                           capture_output=True, timeout=10)
+        subprocess.run([BINARY, 'stop'], env=self.env, capture_output=True, timeout=15)
         for process in self.processes:
             if process.poll() is None:
                 process.kill()
             process.communicate(timeout=10)
+        if self.app_pid is None:
+            result = subprocess.run([BINARY, 'status'], env=self.env, capture_output=True, text=True, timeout=10)
+            match = re.search(r'pid=(\d+)', result.stdout)
+            if match:
+                self.app_pid = int(match.group(1))
+        if self.app_pid:
+            try:
+                os.kill(self.app_pid, signal.SIGTERM)
+            except ProcessLookupError:
+                pass
+            deadline = time.monotonic() + 5
+            while time.monotonic() < deadline and not self.process_exited(self.app_pid):
+                time.sleep(0.04)
         self.directory.cleanup()
 
     def test_hook_lifecycle_changes_real_assertions(self):
         self.ids.add('hook')
-        self.assertIn('No CLI sessions', self.cli('status'))
+        self.assertIn('No active sessions', self.cli('status'))
         self.cli('start', '--id', 'hook')
         self.assertTrue(self.held('hook'))
-        self.cli('start', '--id', 'hook', expected=1)
+        self.cli('start', '30', '--id', 'hook')
         self.cli('stop', '--id', 'hook')
         self.assertFalse(self.held('hook'))
         self.cli('stop', '--id', 'hook')
@@ -82,7 +106,7 @@ class CLIIntegration(unittest.TestCase):
                                 env=self.env, capture_output=True, text=True, timeout=10)
         self.assertEqual(result.returncode, 17, result.stderr)
         self.assertEqual(result.stdout, 'hello world')
-        self.assertIn('No CLI sessions', self.cli('status'))
+        self.assertIn('No active sessions', self.cli('status'))
 
     def test_stop_ends_run_and_releases_assertion(self):
         process = self.launch_run('job', '/bin/sleep', '120')
@@ -114,18 +138,18 @@ class CLIIntegration(unittest.TestCase):
         self.assertTrue(result.returncode != 0 or result.stdout.strip().startswith('Z'),
                         f'Child survived cancellation: {child_pid}')
 
-    def test_crash_recovery_and_independent_sessions(self):
+    def test_app_crash_recovery_and_independent_named_jobs(self):
         self.ids.update(['one', 'two'])
         self.cli('start', '--id', 'one')
         self.cli('start', '--id', 'two')
-        status = self.cli('status', '--id', 'one')
-        pid = int(re.search(r'pid=(\d+)', status).group(1))
-        os.kill(pid, signal.SIGKILL)
-        self.wait_for(lambda: not self.held('one'))
-        self.cli('start', '--id', 'one')
         self.cli('stop', '--id', 'one')
         self.assertTrue(self.held('two'))
-        self.assertFalse(self.held('one'))
+        old_pid = self.app_pid
+        os.kill(old_pid, signal.SIGKILL)
+        self.wait_for(lambda: not self.app_held())
+        self.cli('start', '--id', 'one')
+        self.assertNotEqual(old_pid, self.app_pid)
+        self.assertTrue(self.held('one'))
 
     def test_simultaneous_starts_have_one_owner(self):
         self.ids.add('race')
@@ -133,7 +157,8 @@ class CLIIntegration(unittest.TestCase):
             return subprocess.run([BINARY, 'start', '--id', 'race'], env=self.env,
                                   capture_output=True, text=True, timeout=10).returncode
         with concurrent.futures.ThreadPoolExecutor(max_workers=2) as executor:
-            self.assertEqual(sorted(executor.map(lambda _: start(), range(2))), [0, 1])
+            self.assertEqual(list(executor.map(lambda _: start(), range(2))), [0, 0])
+        self.assertEqual(self.cli('status').count('race: active'), 1)
         self.assertTrue(self.held('race'))
 
     def test_stop_acknowledges_shutdown_before_immediate_restart(self):
@@ -192,14 +217,71 @@ class CLIIntegration(unittest.TestCase):
             os.close(master)
 
     def test_start_preserves_non_socket_endpoint_collision(self):
-        self.ids.add('collision')
-        endpoint = Path(self.directory.name) / 'collision.sock'
+        endpoint = Path(self.directory.name) / '_app-control-v2.sock'
         endpoint.write_text('keep this file')
-        self.cli('start', '--id', 'collision', expected=1)
-        self.cli('run', '--id', 'collision', '--', '/usr/bin/true', expected=1)
-        self.assertTrue(endpoint.exists(), 'An ordinary file was deleted')
+        self.cli('start', expected=1)
         self.assertEqual(endpoint.read_text(), 'keep this file')
         endpoint.unlink()
+
+    def test_app_arguments_helper_and_legacy_start_share_one_owner(self):
+        result = subprocess.run([APP_BINARY, '--help'], env=self.env, capture_output=True, text=True, timeout=5)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn('start', result.stdout)
+        legacy = subprocess.run([APP_BINARY, '--activate', '30', '--no-block-lid'],
+                                env=self.env, capture_output=True, text=True, timeout=15)
+        self.assertEqual(legacy.returncode, 0, legacy.stderr)
+        self.assertIn('default: active', self.cli('status'))
+        pid = self.app_pid
+        self.cli('start', '--id', 'other')
+        self.assertEqual(self.app_pid, pid)
+        stopped = subprocess.run([APP_BINARY, 'stop'], env=self.env, capture_output=True, text=True, timeout=5)
+        self.assertEqual(stopped.returncode, 0, stopped.stderr)
+        self.assertIn('No active sessions', self.cli('status'))
+        self.assertFalse(self.app_held())
+
+    def test_open_args_control_existing_menu_bar_owner(self):
+        self.cli('start')
+        pid = self.app_pid
+        result = subprocess.run(['/usr/bin/open', '-n', APP, '--env',
+                                 f'ESPRESSO_RUNTIME_DIR={self.directory.name}', '--args', 'stop'],
+                                env=self.env, capture_output=True, text=True, timeout=10)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.wait_for(lambda: 'No active sessions' in self.cli('status'))
+        self.assertEqual(self.app_pid, pid)
+        self.assertFalse(self.app_held())
+
+    def test_slow_socket_client_does_not_block_other_commands(self):
+        self.cli('start')
+        stalled = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        try:
+            stalled.connect(str(Path(self.directory.name) / '_app-control-v2.sock'))
+            stalled.sendall(b'sta')
+            started = time.monotonic()
+            self.cli('stop')
+            self.assertLess(time.monotonic() - started, 1.5)
+            self.assertFalse(self.app_held())
+        finally:
+            stalled.close()
+
+    def test_replacement_survives_old_run_completion_and_dead_guardian_is_reaped(self):
+        process = self.launch_run('job', '/bin/sleep', '120')
+        self.cli('start', '30', '--id', 'job')
+        process.communicate(timeout=8)
+        self.assertTrue(self.held('job'))
+        child_file = Path(self.directory.name) / 'crash-child'
+        other = self.launch_run('crash', '/bin/sh', '-c', 'echo $$ > "$1"; exec sleep 120', 'sh', str(child_file))
+        self.wait_for(child_file.exists)
+        child_pid = int(child_file.read_text())
+        try:
+            other.kill()
+            other.wait(timeout=5)
+            self.wait_for(lambda: 'crash: stopped' in self.cli('status', '--id', 'crash'))
+            self.assertTrue(self.held('job'))
+        finally:
+            try:
+                os.kill(child_pid, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
 
     def test_terminal_ctrl_c_cleans_up_signal_ignoring_descendant(self):
         self.ids.add('ctrlc')
@@ -284,7 +366,7 @@ class CLIIntegration(unittest.TestCase):
         self.cli('status', '--json', expected=2)
         self.cli('start', '0', expected=2)
         self.cli('run', '--', '/nonexistent/espresso-test', expected=1)
-        self.assertIn('No CLI sessions', self.cli('status'))
+        self.assertIn('No active sessions', self.cli('status'))
 
 
 if __name__ == '__main__':

@@ -7,18 +7,21 @@ public struct CLIError: Error, CustomStringConvertible {
 
 public enum CLICommand: Equatable {
     case help
-    case start(id: String, minutes: Int?)
-    case serve(id: String, minutes: Int?)
+    case start(id: String, minutes: Int?, blockLid: Bool? = nil)
     case run(id: String?, command: [String])
-    case stop(id: String)
+    case stop(id: String?)
     case status(id: String?)
 
     public static func parse(_ arguments: [String]) throws -> CLICommand {
+        if arguments.first == "--activate" {
+            return try parse(["start"] + arguments.dropFirst())
+        }
         guard let verb = arguments.first else { return .help }
         if arguments.count == 1, ["help", "--help", "-h"].contains(verb) { return .help }
-        let verbs = ["start", "stop", "status", "run", "__serve"]
+        let verbs = ["start", "stop", "status", "run"]
         guard verbs.contains(verb) else { throw CLIError("Unknown command: \(verb). Use --help.") }
         var id: String?
+        var blockLid: Bool?
         var positional: [String] = []
         var command: [String] = []
         var index = 1
@@ -28,7 +31,10 @@ public enum CLICommand: Equatable {
                 command = Array(arguments.dropFirst(index + 1))
                 break
             }
-            if arg == "--id" {
+            if ["--block-lid", "--no-block-lid"].contains(arg), verb == "start" {
+                guard blockLid == nil else { throw CLIError("Supply only one lid override.") }
+                blockLid = arg == "--block-lid"
+            } else if arg == "--id" {
                 guard id == nil, index + 1 < arguments.count else {
                     throw CLIError("Supply --id NAME once.")
                 }
@@ -45,7 +51,7 @@ public enum CLICommand: Equatable {
             }
             index += 1
         }
-        if verb == "start" || verb == "__serve" {
+        if verb == "start" {
             guard positional.count <= 1 else { throw CLIError("Usage: espresso start [minutes] [--id NAME]") }
             var minutes: Int?
             if let value = positional.first {
@@ -55,15 +61,14 @@ public enum CLICommand: Equatable {
                 }
                 minutes = parsed
             }
-            return verb == "start" ? .start(id: id ?? "default", minutes: minutes)
-                : .serve(id: id ?? "default", minutes: minutes)
+            return .start(id: id ?? "default", minutes: minutes, blockLid: blockLid)
         }
         guard positional.isEmpty else { throw CLIError("Unexpected argument: \(positional[0]). Use --help.") }
         switch verb {
         case "run":
             guard !command.isEmpty else { throw CLIError("Usage: espresso run [--id NAME] -- command [args...]") }
             return .run(id: id, command: command)
-        case "stop": return .stop(id: id ?? "default")
+        case "stop": return .stop(id: id)
         default: return .status(id: id)
         }
     }

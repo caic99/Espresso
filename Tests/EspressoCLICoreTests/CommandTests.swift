@@ -7,9 +7,17 @@ final class CommandTests: XCTestCase {
         XCTAssertEqual(try CLICommand.parse(["start"]), .start(id: "default", minutes: nil))
         XCTAssertEqual(try CLICommand.parse(["start", "30", "--id", "build_1"]),
                        .start(id: "build_1", minutes: 30))
-        XCTAssertEqual(try CLICommand.parse(["stop"]), .stop(id: "default"))
+        XCTAssertEqual(try CLICommand.parse(["stop"]), .stop(id: nil))
         XCTAssertEqual(try CLICommand.parse(["status"]), .status(id: nil))
         XCTAssertEqual(try CLICommand.parse(["status", "--id", "build"]), .status(id: "build"))
+    }
+
+    func testLegacyLaunchFlagsUseSharedStartCommand() throws {
+        XCTAssertEqual(try CLICommand.parse(["--activate", "30", "--no-block-lid"]),
+                       .start(id: "default", minutes: 30, blockLid: false))
+        XCTAssertEqual(try CLICommand.parse(["--activate", "--block-lid"]),
+                       .start(id: "default", minutes: nil, blockLid: true))
+        XCTAssertThrowsError(try CLICommand.parse(["start", "--block-lid", "--no-block-lid"]))
     }
 
     func testRemovedCommandsAreRejected() {

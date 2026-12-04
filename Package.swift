@@ -9,7 +9,7 @@ let package = Package(
         .executable(name: "espresso", targets: ["EspressoCLI"])
     ],
     targets: [
-        .executableTarget(name: "EspressoApp", path: "Sources/Espresso"),
+        .executableTarget(name: "EspressoApp", dependencies: ["EspressoCLICore"], path: "Sources/Espresso"),
         .target(name: "EspressoCLICore"),
         .executableTarget(name: "EspressoCLI", dependencies: ["EspressoCLICore"]),
         .testTarget(name: "EspressoCLICoreTests", dependencies: ["EspressoCLICore"])

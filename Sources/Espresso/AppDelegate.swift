@@ -1,6 +1,14 @@
 import AppKit
+import EspressoCLICore
+import Darwin
 
 final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
+    private var sessionServer: AppSessionServer?
+    private var applyingSessionState = false
+    private var terminationSignals: [DispatchSourceSignal] = []
+    // Custom runtime instances are isolated owners and cannot safely touch a
+    // system-global lid flag potentially held by the normal app instance.
+    private let controlsGlobalLid = ProcessInfo.processInfo.environment["ESPRESSO_RUNTIME_DIR"] == nil
     private let keepAwake = KeepAwake()
     private let lidBlocker = LidSleepBlocker()
     private let powerSource = PowerSource()
@@ -22,7 +30,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     /// Whether passwordless `pmset disablesleep` is set up (probed, then
     /// corrected by real engage results and the setup flow).
     private var lidRuleReady = false
-    private var lidBlockSuppressedThisSession = false
 
     /// Snap points for the duration slider, in minutes (15 m – 24 h).
     /// Every stop is pure minutes or whole hours, so the value label is
@@ -39,18 +46,36 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             : UserDefaults.standard.bool(forKey: Self.blockLidSleepKey)
     }
 
+    private var wantsLidBlock: Bool {
+        sessionServer?.snapshot.shouldBlockLid(preference: blockLidSleepPreferred, allowed: controlsGlobalLid) ?? false
+    }
+
     func applicationDidFinishLaunching(_ notification: Notification) {
-        lidBlocker.reconcileAtLaunch()
-        lidRuleReady = LidSleepSetup.probeReady()
+        do {
+            // Claim ownership before reconciling a global flag. A second app
+            // instance must never clear the running owner's lid block.
+            sessionServer = try AppSessionServer { [weak self] snapshot in
+                guard let self else { throw CLIError("Espresso is quitting.") }
+                try self.applySessionState(snapshot)
+            }
+        } catch {
+            FileHandle.standardError.write(Data("espresso: \(error)\n".utf8))
+            NSApp.terminate(nil)
+            return
+        }
+        if controlsGlobalLid { lidBlocker.reconcileAtLaunch() }
+        lidRuleReady = controlsGlobalLid && LidSleepSetup.probeReady()
         sleepInfo = SleepInfo.current()
         keepAwake.onChange = { [weak self] in
             guard let self else { return }
             if !self.keepAwake.isActive {
+                if !self.applyingSessionState { try? self.sessionServer?.stopAll() }
                 self.autoEngageFailed = false
-                self.lidBlockSuppressedThisSession = false
                 self.disengageLidBlockOrWarn()
-            } else {
+            } else if self.wantsLidBlock {
                 self.engageLidBlockIfAppropriate()
+            } else {
+                self.disengageLidBlockOrWarn()
             }
             self.refreshUI()
         }
@@ -61,13 +86,47 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         }
         powerSource.startObserving()
         buildStatusItem()
-        handleLaunchArguments()
+        sessionServer?.statusDetail = { [weak self] in
+            guard let self else { return "" }
+            return "lid=\(self.lidBlocker.isEngaged ? "blocked" : "allowed") display=\(self.keepAwake.allowDisplaySleep ? "may-sleep" : "awake")"
+        }
+        sessionServer?.startServing()
+        for value in [SIGINT, SIGTERM, SIGHUP] {
+            signal(value, SIG_IGN)
+            let source = DispatchSource.makeSignalSource(signal: value, queue: .main)
+            source.setEventHandler { NSApp.terminate(nil) }
+            source.resume()
+            terminationSignals.append(source)
+        }
         refreshUI()
     }
 
     func applicationWillTerminate(_ notification: Notification) {
+        sessionServer?.shutdown()
         lidBlocker.disengage()
         keepAwake.deactivate()
+    }
+
+    private func applySessionState(_ snapshot: SessionSnapshot) throws {
+        applyingSessionState = true
+        defer { applyingSessionState = false }
+        autoEngageFailed = false
+        if snapshot.isActive {
+            guard keepAwake.synchronize(endDate: snapshot.endDate) else {
+                throw CLIError("Could not acquire the app's keep-awake assertion.")
+            }
+            if !wantsLidBlock && lidBlocker.isEngaged {
+                throw CLIError("Could not release the lid-sleep block for the requested policy.")
+            }
+            if snapshot.blockLid == true && controlsGlobalLid && !lidBlocker.isEngaged {
+                throw CLIError("Lid-close blocking is unavailable. Complete setup in the Espresso menu first.")
+            }
+        } else {
+            keepAwake.deactivate()
+            guard !lidBlocker.isEngaged else {
+                throw CLIError("Could not release the lid-sleep block. Run sudo pmset disablesleep 0 to restore sleep.")
+            }
+        }
     }
 
     // MARK: - Menu
@@ -228,7 +287,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     func menuWillOpen(_ menu: NSMenu) {
         sleepInfo = SleepInfo.current()
-        if !lidRuleReady {
+        if controlsGlobalLid && !lidRuleReady {
             lidRuleReady = LidSleepSetup.probeReady()  // picks up a rule added by hand
         }
         refreshUI()
@@ -255,11 +314,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         startSession(minutes: nil)
     }
 
-    /// Restarting a session in place never passes through an inactive
-    /// onChange, so clear the per-session lid-block backoff here.
+    /// Menu actions enter the same session manager as app arguments and CLI requests.
     private func startSession(minutes: Int?) {
-        autoEngageFailed = false
-        keepAwake.activate(minutes: minutes)
+        do { try sessionServer?.startFromMenu(minutes: minutes) }
+        catch { showAlert(L("Could not start session"), String(describing: error)) }
     }
 
     /// Continuous action: preview only. The commit comes from DurationSlider's
@@ -279,7 +337,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     @objc private func toggleSession() {
         if keepAwake.isActive {
-            keepAwake.deactivate()
+            do { try sessionServer?.stopAll() }
+            catch { showAlert(L("Lid-sleep block is still on"), String(describing: error)) }
         } else {
             commitSliderSelection()
         }
@@ -292,18 +351,18 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     /// The checkmark: actual engagement during a session; otherwise whether
     /// the next session will block (preference on and setup done).
     private var lidBlockDisplayedOn: Bool {
-        keepAwake.isActive ? lidBlocker.isEngaged : (blockLidSleepPreferred && lidRuleReady)
+        lidBlocker.isEngaged || (!keepAwake.isActive && controlsGlobalLid && blockLidSleepPreferred && lidRuleReady)
     }
 
     /// Clicks always flip what the checkmark shows. Turning it on before
     /// setup opens the setup offer; declining that turns the preference off,
     /// so the checkmark never claims a block that can't happen.
     @objc private func toggleLidBlock() {
-        guard !LidSleepSetup.isRunning else { return }
+        guard controlsGlobalLid, !LidSleepSetup.isRunning else { return }
         let wantOn = !lidBlockDisplayedOn
         autoEngageFailed = false
-        lidBlockSuppressedThisSession = false
         UserDefaults.standard.set(wantOn, forKey: Self.blockLidSleepKey)
+        try? sessionServer?.useLidPreference()
         if !wantOn {
             disengageLidBlockOrWarn()
         } else if !lidRuleReady {
@@ -320,8 +379,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     /// a user-initiated toggle; auto paths stay quiet, back off after a
     /// failure, and the live checkmark reflects the truth instead.
     private func engageLidBlockIfAppropriate(interactive: Bool = false, afterSetup: Bool = false) {
-        guard blockLidSleepPreferred, keepAwake.isActive, !lidBlocker.isEngaged,
-              !lidBlockSuppressedThisSession else { return }
+        guard wantsLidBlock, keepAwake.isActive, !lidBlocker.isEngaged else { return }
         if !interactive && autoEngageFailed { return }
         if !lidBlocker.engage() {
             // The session may have ended while the privileged command ran
@@ -400,7 +458,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     }
 
     private func disengageLidBlockOrWarn() {
-        if !lidBlocker.disengage() {
+        if !lidBlocker.disengage(), !applyingSessionState {
             showAlert(L("Lid-sleep block is still on"),
                       L("Espresso couldn’t clear “pmset disablesleep”. Run "
                         + "“sudo pmset disablesleep 0” in Terminal to restore normal lid behavior."))
@@ -486,7 +544,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             lidBlockItem.title = L("Waiting for Administrator Approval…")
         } else {
             // Ellipsis = clicking opens a dialog (the one-time setup offer).
-            lidBlockItem.isEnabled = true
+            lidBlockItem.isEnabled = controlsGlobalLid
             lidBlockItem.title = (!lidRuleReady && !lidBlocker.isEngaged)
                 ? L("Block Lid-Close Sleep…") : L("Block Lid-Close Sleep")
         }
@@ -527,30 +585,4 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         return L("%dm", minutes)
     }
 
-    // MARK: - Launch arguments
-
-    /// `--activate [minutes]` starts a session at launch (indefinite when no
-    /// valid minute count follows). The default-on preference engages the
-    /// lid block with it; `--no-block-lid` suppresses that for the launched
-    /// session only, and `--block-lid` forces it even when the preference is
-    /// off.
-    private func handleLaunchArguments() {
-        let args = CommandLine.arguments
-        guard let flagIndex = args.firstIndex(of: "--activate") else { return }
-        if args.contains("--no-block-lid") {
-            lidBlockSuppressedThisSession = true  // cleared when the session ends
-        }
-        var minutes: Int?
-        if args.indices.contains(flagIndex + 1) {
-            minutes = Int(args[flagIndex + 1])
-        }
-        keepAwake.activate(minutes: minutes)
-        if args.contains("--block-lid"), keepAwake.isActive {
-            lidBlockSuppressedThisSession = false
-            lidBlocker.engage()
-            if !keepAwake.isActive {
-                lidBlocker.disengage()
-            }
-        }
-    }
 }

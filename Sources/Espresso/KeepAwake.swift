@@ -54,19 +54,21 @@ final class KeepAwake {
         return max(0, endDate.timeIntervalSinceNow)
     }
 
-    /// Start (or restart) a session. `minutes == nil` means indefinite.
-    func activate(minutes: Int?) {
-        releaseSession()
-        if createAssertion() {
+    /// Apply the app server's aggregate lifetime without churning an existing
+    /// assertion whenever a named job starts or finishes.
+    @discardableResult
+    func synchronize(endDate: Date?) -> Bool {
+        if !isActive {
+            guard createAssertion() else { return false }
             isActive = true
-            if let minutes, minutes > 0 {
-                sessionMinutes = minutes
-                let end = Date().addingTimeInterval(TimeInterval(minutes) * 60)
-                endDate = end
-                scheduleExpiry(at: end)
-            }
         }
+        timer?.invalidate()
+        timer = nil
+        self.endDate = endDate
+        sessionMinutes = endDate.map { max(1, Int(ceil($0.timeIntervalSinceNow / 60))) }
+        if let endDate { scheduleExpiry(at: endDate) }
         onChange?()
+        return true
     }
 
     func deactivate() {

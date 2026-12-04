@@ -54,126 +54,148 @@ System Settings → General → Login Items.
 
 ## Command line and agent hooks
 
-The standalone `espresso` CLI works without the menu bar app. Build and install:
+The command line and menu bar app control the **same keep-awake sessions**.
+Starting from either interface updates the menu. Stopping from either releases
+Espresso's assertion and lid block when no other Espresso session remains.
+The app launches automatically when a command needs it.
+
+### Use the app directly
 
 ```bash
-./install-cli.sh                 # installs to ~/.local/bin/espresso
-./install-cli.sh /usr/local      # optional installation prefix; needs write access
+# App-launch commands, including when Espresso is already running:
+open -n build/Espresso.app --args start 30
+open -n build/Espresso.app --args stop
+
+# Direct execution returns output and exit codes to your terminal:
+build/Espresso.app/Contents/MacOS/Espresso status
+build/Espresso.app/Contents/MacOS/Espresso run -- make test
 ```
 
-Add the installation prefix's `bin` directory to your `PATH`. You can also run
-`.build/release/espresso` directly after `swift build -c release --product espresso`,
-or use `Espresso.app/Contents/Helpers/espresso` from a built app bundle.
-For an app installed in `/Applications`, call the bundled CLI directly or link it
-into your PATH:
+Use `open -n` to deliver arguments through a fresh command process; macOS does
+not pass new launch arguments to an existing instance with plain `open`.
+The command process forwards to the one menu bar owner and exits. For `status`,
+`--help`, and `run`, direct execution is preferable because `open` does not return
+the command's terminal output or exit status.
+
+For an app installed in `/Applications`, add a shortcut:
 
 ```bash
-/Applications/Espresso.app/Contents/Helpers/espresso --help
 mkdir -p ~/.local/bin
-ln -s /Applications/Espresso.app/Contents/Helpers/espresso ~/.local/bin/espresso
+ln -s /Applications/Espresso.app/Contents/MacOS/Espresso ~/.local/bin/espresso
+espresso --help
 ```
 
-The link continues to use the bundled CLI when you replace the app with an update.
-Add `~/.local/bin` to your `PATH` if needed.
+Add `~/.local/bin` to your `PATH` if needed. The shortcut follows app updates.
+The previous `Contents/Helpers/espresso` path continues to work and controls the
+same app. There is no separate CLI keep-awake daemon.
 
-The GUI's Swift package product is named `EspressoApp` to avoid a filename collision
-with `espresso` on macOS; the app bundle is still named `Espresso.app`.
+To build and install from source:
+
+```bash
+./make-app.sh
+./install-cli.sh                 # installs app and CLI under ~/.local
+./install-cli.sh /usr/local      # optional prefix; needs write access
+```
+
+The installer places the app at `<prefix>/Applications/Espresso.app` and links
+`<prefix>/bin/espresso` to its executable. The GUI's Swift package product is
+`EspressoApp`; the thin CLI product is `espresso`, avoiding a case-insensitive
+filename collision. Both use the same command implementation.
 
 ### Command-line help
 
-Run `espresso --help` (or `espresso help`) to see the available commands:
+Run `espresso --help` (or `espresso help`):
 
 ```text
 Usage: espresso COMMAND [options]
 
-  start [minutes] [--id NAME]   Start an active background session
-  stop [--id NAME]              End a session (safe to repeat)
-  status [--id NAME]            Show plain-text session status
+  start [minutes] [--id NAME]   Start or update the menu bar app's session
+  stop [--id NAME]              Stop all sessions, or only the named session
+  status [--id NAME]            Show the menu bar app's shared session state
   run [--id NAME] -- CMD [ARG]  Keep awake until CMD exits
 
-start and controls use ID 'default'. run generates an ID if omitted;
-status without --id lists all live CLI sessions. Use --id to control a run.
-start keeps awake; stop releases keep-awake and ends the session.
-The display may sleep; CLI sessions do not change lid-close behavior.
+start uses ID 'default'; run generates an ID if omitted.
+The menu reflects all sessions. Its stop action and bare stop end all jobs.
+Display and lid settings follow the menu bar app's preferences.
+start accepts --block-lid or --no-block-lid as a per-session override.
+Legacy --activate [minutes] is an alias for start.
 Exit codes: 0 success, 1 operation failed, 2 usage error; run returns CMD's code.
 ```
 
-| Command | Behavior |
-| --- | --- |
-| `espresso start [minutes]` | Create an active background session, optionally timed. |
-| `espresso stop` | End the session; safe to repeat. |
-| `espresso status` | List all live CLI sessions as plain text. |
-| `espresso run -- command args...` | Keep awake until the command exits, then clean up. |
-
-`start` and controls use the session ID `default`. Pass `--id NAME` to any command
-to target an independent session. IDs contain 1–40 ASCII letters, digits,
-underscores or hyphens. Starting an existing ID fails rather than replacing it.
-`start` keeps the Mac awake until `stop`, expiry, or process termination releases
-its assertion and ends the session. `status --id NAME` shows `stopped` when that
-session is absent. There is no JSON output option.
-
-Wrap a command for automatic cleanup, including a nonzero exit or Ctrl-C:
+### Sessions and hooks
 
 ```bash
-espresso run -- make test
-espresso run --id build -- sh -c 'make && make test'
+# Job-start hook:
+espresso start
+
+# Job-completion hook: release keep-awake and allow normal sleep:
+espresso stop
+
+# Or wrap a job for automatic completion and signal cleanup:
+espresso run -- sh -c 'make && make test'
 ```
 
-`run` generates an ID when omitted and prints it to stderr; the wrapped command's
-stdin, stdout and stderr stay connected. It returns the command's exit code
-(`128 + signal` when terminated by a signal). The child receives its ID in
-`ESPRESSO_SESSION_ID`, so it can inspect its session with
-`espresso status --id "$ESPRESSO_SESSION_ID"`.
-Stopping a `run` session also terminates its command process group, with forced
-cleanup if it ignores termination.
+`start [minutes]` starts or updates the default session also used by the menu's
+Keep Awake action. An omitted duration means indefinite. `stop` ends **all**
+Espresso sessions, matching the menu's stop action. It is safe to repeat.
+`status` reports the shared state as plain text, including the owning app PID
+and actual lid/display policy; there is no JSON option.
 
-For separate agent hook commands:
+For overlapping jobs, use distinct IDs:
 
 ```bash
-# Job-start hook (use a unique ID if jobs can overlap):
-espresso start --id agent-job
-
-# Job-completion hook: release keep-awake and end the session:
-espresso stop --id agent-job
+espresso start --id build-a
+espresso start --id build-b
+espresso stop --id build-a       # build-b keeps the app awake
+espresso status
+espresso stop                    # ends every session
 ```
 
-Use an absolute path to `espresso` in hooks whose environment has a limited
-`PATH`. CLI control commands return 0 on success, 1 on operational failure,
-and 2 on invalid arguments. `stop` releases Espresso's assertion;
-it does not request immediate sleep. Other CLI sessions and other applications
-can continue holding the Mac awake.
+IDs contain 1–40 ASCII letters, digits, underscores or hyphens. Starting an
+existing ID updates its duration; `run --id NAME` requires an unused ID.
+The menu shows the combined lifetime: indefinite if any session is indefinite,
+otherwise the latest expiry. Changing the menu duration updates the default
+session; named jobs remain until stopped, expired, or completed.
 
-CLI sessions prevent **idle system sleep**, allowing the display to sleep. They
-**do not block lid-close sleep** or change `pmset disablesleep`: that setting is
-system-wide and cannot be safely owned by independent GUI and CLI sessions.
-If the menu bar app is already keeping the Mac awake or blocking lid sleep,
-CLI commands do not override it. Use the app for lid-close blocking.
+`run` generates an ID when omitted and prints it to stderr. Its child inherits
+stdin, stdout, and stderr, and receives `ESPRESSO_SESSION_ID`. The wrapper returns
+the child's exit code (`128 + signal` for cancellation). Stop from the menu or CLI
+also cancels a wrapped command. Completing an old run never stops a replacement
+session. The app detects a crashed run wrapper and releases that run's session.
+Quitting the app ends all sessions and cancels active wrappers.
 
-Session control uses a private Unix socket in `/tmp/espresso-<uid>`; no network
-port or GUI connection is needed. `ESPRESSO_RUNTIME_DIR` can select another short,
-absolute, user-owned directory with permissions `0700`. Each session has a small
-background owner process; quitting a terminal does not end a `start` session.
-Use `stop` or a timed `start` to end it. After a crash, macOS automatically releases
-the process's assertion, and the next `start` can reclaim the stale endpoint.
-Persistent `.lock` files are harmless and are kept to serialize concurrent starts.
+CLI commands honor the menu's display and lid preferences. Thus a job can keep
+running with the lid closed if **Block Lid-Close Sleep** is already set up.
+`start --no-block-lid` suppresses lid blocking for that session;
+`start --block-lid` requests it even if the preference is off. Setup still happens
+through the menu; command-line hooks never open administrator dialogs.
+`stop` requests normal sleep eligibility, not immediate system sleep. Other apps
+may still hold the Mac awake.
 
-### Legacy GUI launch arguments
+Use an absolute executable path in hooks with a limited `PATH`. Commands return
+0 on success, 1 on operational failure, and 2 on invalid arguments. `run` returns
+its child's exit code. A failed lid-block release returns an error so a hook can
+detect it; `status` shows whether the flag remains held.
 
-`--activate [minutes]` starts a session at launch:
+### Legacy launch arguments
+
+Existing launch syntax is an alias for the unified `start` command:
 
 ```bash
-open build/Espresso.app --args --activate 30   # keep awake for 30 minutes
-open build/Espresso.app --args --activate      # keep awake indefinitely
-open build/Espresso.app --args --activate --no-block-lid   # session without the lid block
-open build/Espresso.app --args --activate --block-lid      # force the lid block even if unchecked
+open -n build/Espresso.app --args --activate 30
+open -n build/Espresso.app --args --activate --no-block-lid
+open -n build/Espresso.app --args --activate --block-lid
 ```
 
-Verify what Espresso is holding:
+### Runtime location
 
-```bash
-pmset -g assertions | grep Espresso
-pmset -g | grep -E "sleep|SleepDisabled"
-```
+Control uses a private per-user Unix socket in `/tmp/espresso-<uid>`; no network
+port is exposed. `ESPRESSO_APP_PATH` can select a specific app bundle when it is
+not installed or adjacent to the executable. `ESPRESSO_RUNTIME_DIR` selects a
+short, absolute, user-owned directory with permissions `0700`. Such custom
+runtime instances are isolated and never modify global lid settings, preventing
+them from interfering with the normal app's system-wide lid block. Persistent
+`.lock` files are harmless and serialize app ownership after crashes.
 
 ## How it works
 

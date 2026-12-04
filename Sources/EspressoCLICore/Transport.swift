@@ -67,10 +67,10 @@ private func receiveLine(_ fd: Int32) throws -> String {
     throw CLIError("Session message is too long.")
 }
 
-struct RuntimeDirectory {
+public struct RuntimeDirectory {
     let path: String
 
-    init() throws {
+    public init() throws {
         path = ProcessInfo.processInfo.environment["ESPRESSO_RUNTIME_DIR"] ?? "/tmp/espresso-\(getuid())"
         guard path.hasPrefix("/") else { throw CLIError("ESPRESSO_RUNTIME_DIR must be an absolute path.") }
         if mkdir(path, 0o700) != 0, errno != EEXIST { throw systemError("Create runtime directory") }
@@ -90,7 +90,7 @@ struct RuntimeDirectory {
     }
 
     /// nil means no live endpoint; a timed-out or inaccessible endpoint is an error.
-    func request(_ command: String, id: String) throws -> String? {
+    public func request(_ command: String, id: String) throws -> String? {
         let fd = socket(AF_UNIX, SOCK_STREAM, 0)
         guard fd >= 0 else { throw systemError("Create session socket") }
         defer { close(fd) }
@@ -121,6 +121,7 @@ struct RuntimeDirectory {
 /// The persistent lock serializes ownership, including stale socket reclamation.
 /// Never unlink lock files: waiters must always contend on the same inode.
 final class SessionEndpoint {
+    private var source: DispatchSourceRead?
     private var lockFD: Int32 = -1
     private var ownsSocket = false
     private var listener: Int32 = -1
@@ -153,25 +154,42 @@ final class SessionEndpoint {
         guard listen(listener, 16) == 0 else { throw systemError("Listen for session commands") }
     }
 
-    /// At most one bounded request per call so signals and expiry keep advancing.
-    func processRequest(_ handle: (String) throws -> String) {
-        guard listener >= 0 else { return }
-        let client = accept(listener, nil, nil)
-        guard client >= 0 else { return }
-        defer { close(client) }
-        configure(client)
-        do {
-            let command = try receiveLine(client)
-            let response = try handle(command)
-            try sendLine(client, "OK\t" + response)
-        } catch {
-            try? sendLine(client, "ERR\t" + String(describing: error).replacingOccurrences(of: "\n", with: " "))
+    /// Accept on the main thread, read/write off-thread, mutate state on main.
+    /// A partial or stalled client cannot block menu tracking or power callbacks.
+    func startServing(_ handle: @escaping (String) throws -> String) {
+        let source = DispatchSource.makeReadSource(fileDescriptor: listener, queue: .main)
+        source.setEventHandler { [weak self] in
+            guard let self, self.listener >= 0 else { return }
+            let client = accept(self.listener, nil, nil)
+            guard client >= 0 else { return }
+            configure(client)
+            DispatchQueue.global(qos: .userInitiated).async {
+                do {
+                    let command = try receiveLine(client)
+                    DispatchQueue.main.async {
+                        let response: String
+                        do { response = "OK\t" + (try handle(command)) }
+                        catch { response = "ERR\t" + String(describing: error).replacingOccurrences(of: "\n", with: " ") }
+                        DispatchQueue.global(qos: .userInitiated).async {
+                            defer { close(client) }
+                            try? sendLine(client, response)
+                        }
+                    }
+                } catch {
+                    defer { close(client) }
+                    try? sendLine(client, "ERR\t" + String(describing: error).replacingOccurrences(of: "\n", with: " "))
+                }
+            }
         }
+        self.source = source
+        source.resume()
     }
 
     /// Release ownership before acknowledging stop, so a new start is safe.
     /// Failed contenders never unlink the actual owner's socket.
     func shutdown() {
+        source?.cancel()
+        source = nil
         if listener >= 0 { close(listener); listener = -1 }
         if ownsSocket { _ = unlink(path); ownsSocket = false }
         if lockFD >= 0 { close(lockFD); lockFD = -1 }
