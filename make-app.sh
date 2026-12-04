@@ -10,8 +10,9 @@ VERSION="${ESPRESSO_VERSION:-${GIT_VERSION:-0.0.0}}"
 
 APP=build/Espresso.app
 rm -rf "$APP"
-mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources"
-cp .build/release/Espresso "$APP/Contents/MacOS/Espresso"
+mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Helpers" "$APP/Contents/Resources"
+cp .build/release/EspressoApp "$APP/Contents/MacOS/Espresso"
+cp .build/release/espresso "$APP/Contents/Helpers/espresso"
 cp Resources/AppIcon.icns "$APP/Contents/Resources/AppIcon.icns"
 cp -R Resources/en.lproj Resources/zh-Hans.lproj "$APP/Contents/Resources/"
 
@@ -36,6 +37,7 @@ cat > "$APP/Contents/Info.plist" <<EOF
 </plist>
 EOF
 
+codesign --force -s - "$APP/Contents/Helpers/espresso"
 codesign --force -s - "$APP"
 echo "✅ Built $APP (v${VERSION})"
 echo "   Launch:         open $APP"

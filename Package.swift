@@ -4,7 +4,14 @@ import PackageDescription
 let package = Package(
     name: "Espresso",
     platforms: [.macOS(.v13)],
+    products: [
+        .executable(name: "EspressoApp", targets: ["EspressoApp"]),
+        .executable(name: "espresso", targets: ["EspressoCLI"])
+    ],
     targets: [
-        .executableTarget(name: "Espresso", path: "Sources/Espresso")
+        .executableTarget(name: "EspressoApp", path: "Sources/Espresso"),
+        .target(name: "EspressoCLICore"),
+        .executableTarget(name: "EspressoCLI", dependencies: ["EspressoCLICore"]),
+        .testTarget(name: "EspressoCLICoreTests", dependencies: ["EspressoCLICore"])
     ]
 )

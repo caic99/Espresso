@@ -17,6 +17,9 @@ jobs:
       - name: Swift version
         run: swift --version
 
+      - name: Unit tests
+        run: swift test
+
       - name: Build (release)
         run: swift build -c release
 
@@ -26,8 +29,12 @@ jobs:
       - name: Verify bundle
         run: |
           test -x build/Espresso.app/Contents/MacOS/Espresso
+          test -x build/Espresso.app/Contents/Helpers/espresso
           plutil -lint build/Espresso.app/Contents/Info.plist
           codesign --verify --verbose build/Espresso.app
+
+      - name: CLI lifecycle tests
+        run: python3 Tests/cli_integration.py .build/release/espresso
 
       - name: Zip app
         run: ditto -c -k --keepParent build/Espresso.app build/Espresso.app.zip

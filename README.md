@@ -52,7 +52,94 @@ open build/Espresso.app
 The bundle is ad-hoc signed. To start Espresso at login, add it in
 System Settings → General → Login Items.
 
-## Scripting
+## Command line and agent hooks
+
+The standalone `espresso` CLI works without the menu bar app. Build and install:
+
+```bash
+./install-cli.sh                 # installs to ~/.local/bin/espresso
+./install-cli.sh /usr/local      # optional installation prefix; needs write access
+```
+
+Add the installation prefix's `bin` directory to your `PATH`. You can also run
+`.build/release/espresso` directly after `swift build -c release --product espresso`,
+or use `Espresso.app/Contents/Helpers/espresso` from a built app bundle.
+For an app installed in `/Applications`, call the bundled CLI directly or link it
+into your PATH:
+
+```bash
+/Applications/Espresso.app/Contents/Helpers/espresso --help
+mkdir -p ~/.local/bin
+ln -s /Applications/Espresso.app/Contents/Helpers/espresso ~/.local/bin/espresso
+```
+
+The link continues to use the bundled CLI when you replace the app with an update.
+Add `~/.local/bin` to your `PATH` if needed.
+
+The GUI's Swift package product is named `EspressoApp` to avoid a filename collision
+with `espresso` on macOS; the app bundle is still named `Espresso.app`.
+
+| Command | Behavior |
+| --- | --- |
+| `espresso start [minutes]` | Create an active background session, optionally timed. |
+| `espresso stop` | End the session; safe to repeat. |
+| `espresso status` | List all live CLI sessions as plain text. |
+| `espresso run -- command args...` | Keep awake until the command exits, then clean up. |
+
+`start` and controls use the session ID `default`. Pass `--id NAME` to any command
+to target an independent session. IDs contain 1–40 ASCII letters, digits,
+underscores or hyphens. Starting an existing ID fails rather than replacing it.
+`start` keeps the Mac awake until `stop`, expiry, or process termination releases
+its assertion and ends the session. `status --id NAME` shows `stopped` when that
+session is absent. There is no JSON output option.
+
+Wrap a command for automatic cleanup, including a nonzero exit or Ctrl-C:
+
+```bash
+espresso run -- make test
+espresso run --id build -- sh -c 'make && make test'
+```
+
+`run` generates an ID when omitted and prints it to stderr; the wrapped command's
+stdin, stdout and stderr stay connected. It returns the command's exit code
+(`128 + signal` when terminated by a signal). The child receives its ID in
+`ESPRESSO_SESSION_ID`, so it can inspect its session with
+`espresso status --id "$ESPRESSO_SESSION_ID"`.
+Stopping a `run` session also terminates its command process group, with forced
+cleanup if it ignores termination.
+
+For separate agent hook commands:
+
+```bash
+# Job-start hook (use a unique ID if jobs can overlap):
+espresso start --id agent-job
+
+# Job-completion hook: release keep-awake and end the session:
+espresso stop --id agent-job
+```
+
+Use an absolute path to `espresso` in hooks whose environment has a limited
+`PATH`. CLI control commands return 0 on success, 1 on operational failure,
+and 2 on invalid arguments. `stop` releases Espresso's assertion;
+it does not request immediate sleep. Other CLI sessions and other applications
+can continue holding the Mac awake.
+
+CLI sessions prevent **idle system sleep**, allowing the display to sleep. They
+**do not block lid-close sleep** or change `pmset disablesleep`: that setting is
+system-wide and cannot be safely owned by independent GUI and CLI sessions.
+If the menu bar app is already keeping the Mac awake or blocking lid sleep,
+CLI commands do not override it. Use the app for lid-close blocking.
+
+Session control uses a private Unix socket in `/tmp/espresso-<uid>`; no network
+port or GUI connection is needed. `ESPRESSO_RUNTIME_DIR` can select another short,
+absolute, user-owned directory with permissions `0700`. Each session has a small
+background owner process; quitting a terminal does not end a `start` session.
+Use `stop` or a timed `start` to end it. After a crash, macOS automatically releases
+the process's assertion, and the next `start` can reclaim the stale endpoint.
+Persistent `.lock` files are harmless and are kept to serialize concurrent starts.
+
+### Legacy GUI launch arguments
+
 
 `--activate [minutes]` starts a session at launch:
 
